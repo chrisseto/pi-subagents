@@ -20,6 +20,7 @@ const WORKTREE_NAMING_BRANCH_MAX_BYTES = 256;
 const WORKTREE_COMMAND_OUTPUT_MAX_BYTES = 128 * 1024;
 const WORKTRUNK_COMMAND = process.platform === "win32" ? "git" : "wt";
 const WORKTRUNK_ARG_PREFIX = process.platform === "win32" ? ["wt"] : [];
+const JJ_COMMAND = "jj";
 export const MACHINE_DIFF_OPTIONS = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--no-relative"] as const;
 const MACHINE_PATCH_OPTIONS = [...MACHINE_DIFF_OPTIONS, "--binary"] as const;
 const PATCH_VALIDATION_OPTIONS = ["apply", "--check", "--cached", "--reverse", "--binary", "--whitespace=nowarn"] as const;
@@ -169,7 +170,7 @@ const DEFAULT_WORKTREE_SETUP_HOOK_TIMEOUT_MS = 30000;
 /** In-memory evidence only. Callers project this into existing handoff diagnostics. */
 export interface WorktreeSetupProgress {
 	setup: WorktreeSetup;
-	attempts: Array<{ index: number; branch: string; path?: string; validated: boolean; command?: WorktreeSetupProgress["command"]; hookCommand?: WorktreeSetupProgress["command"] }>;
+	attempts: Array<{ index: number; branch: string; path?: string; validated: boolean; provider?: ManagedWorktreeProvider; command?: WorktreeSetupProgress["command"]; hookCommand?: WorktreeSetupProgress["command"] }>;
 	phase: string;
 	command?: { command: string; args: string[]; pid?: number; processGroupId?: number; result?: Omit<SetupCommandResult, "stdout" | "stdoutBuffer" | "stderr"> };
 	unknown?: string;
@@ -250,11 +251,11 @@ class SetupTransaction {
 		const result = await this.git(cwd, args);
 		return result.stdout;
 	}
-	attempt(index: number, branch: string, worktreePath?: string): void {
+	attempt(index: number, branch: string, worktreePath?: string, provider?: ManagedWorktreeProvider): void {
 		this.check();
 		this.progress.phase = "allocation";
 		this.progress.command = undefined;
-		this.progress.attempts.push({ index, branch, path: worktreePath, validated: false });
+		this.progress.attempts.push({ index, branch, path: worktreePath, validated: false, ...(provider ? { provider } : {}) });
 		this.publish();
 	}
 	validated(worktree: WorktreeInfo): void {
@@ -607,14 +608,66 @@ function probeWorktrunk(): WorktrunkCapability {
 	return { available: true };
 }
 
+interface JJCapability {
+	available: boolean;
+	reason?: string;
+}
+
+function runJJ(args: string[], cwd?: string): WorktreeCommandResult {
+	try {
+		const result = spawnSync(JJ_COMMAND, args, {
+			cwd,
+			encoding: "utf-8",
+			windowsHide: true,
+			shell: false,
+			maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES,
+		});
+		const stdout = result.stdout ?? "";
+		const stderr = result.stderr ?? "";
+		if (Buffer.byteLength(stdout, "utf-8") > WORKTREE_COMMAND_OUTPUT_MAX_BYTES) throw new Error("jj stdout exceeds the output limit");
+		return { stdout, stderr, status: result.status, ...(result.error ? { error: result.error } : {}) };
+	} catch (error) {
+		return { stdout: "", stderr: "", status: null, error: error instanceof Error ? error : new Error(String(error)) };
+	}
+}
+
+function probeJJ(): JJCapability {
+	const result = runJJ(["--version"]);
+	if (result.status !== 0) return { available: false, reason: result.error?.message || result.stderr.trim() || "jj is unavailable" };
+	const version = result.stdout.trim().match(/\b(?:jj\s+)?v?(\d+\.\d+(?:\.\d+)?)\b/i)?.[1];
+	if (!version) return { available: false, reason: "jj returned an invalid version" };
+	const help = runJJ(["workspace", "add", "--help"]);
+	if (help.status !== 0) return { available: false, reason: help.error?.message || help.stderr.trim() || "jj workspace add capability is unavailable" };
+	const helpText = `${help.stdout}\n${help.stderr}`;
+	const requiredCapabilities = ["--name", "--colocate", "-r"];
+	const missing = requiredCapabilities.filter((flag) => !helpText.includes(flag));
+	if (missing.length > 0) return { available: false, reason: `jj workspace add is missing required capabilities: ${missing.join(", ")}` };
+	return { available: true };
+}
+
+/** A jj + git colocated repository has `.jj` at its root. */
+function isJJColocatedRepository(repoRoot: string): boolean {
+	try {
+		return fs.statSync(path.join(repoRoot, ".jj")).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
 /** Resolve a requested provider without silently switching after allocation starts. */
 export function resolveWorktreeProvider(requested: WorktreeProvider | undefined, baseDir?: string): ManagedWorktreeProvider {
 	const selection = requested ?? DEFAULT_WORKTREE_PROVIDER;
-	if (selection !== "auto" && selection !== "native" && selection !== "worktrunk") throw new Error(`worktree provider must be "auto", "native", or "worktrunk"`);
+	if (selection !== "auto" && selection !== "native" && selection !== "worktrunk" && selection !== "jj") throw new Error(`worktree provider must be "auto", "native", "worktrunk", or "jj"`);
 	if (selection === "native") return "native";
 	if (hasConfiguredWorktreeBaseDir(baseDir)) {
 		if (selection === "worktrunk") throw new Error("worktreeProvider='worktrunk' cannot be combined with worktreeBaseDir or PI_SUBAGENTS_WORKTREE_DIR");
+		if (selection === "jj") throw new Error("worktreeProvider='jj' cannot be combined with worktreeBaseDir or PI_SUBAGENTS_WORKTREE_DIR");
 		return "native";
+	}
+	if (selection === "jj") {
+		const capability = probeJJ();
+		if (capability.available) return "jj";
+		throw new Error(`jj provider is unavailable: ${capability.reason ?? "unknown capability failure"}`);
 	}
 	const capability = probeWorktrunk();
 	if (capability.available) return "worktrunk";
@@ -624,11 +677,31 @@ export function resolveWorktreeProvider(requested: WorktreeProvider | undefined,
 
 async function resolveSetupProvider(tx: SetupTransaction, requested: WorktreeProvider | undefined, baseDir: string | undefined, repoRoot: string): Promise<ManagedWorktreeProvider> {
 	const selection = requested ?? DEFAULT_WORKTREE_PROVIDER;
-	if (selection !== "auto" && selection !== "native" && selection !== "worktrunk") throw new Error('worktree provider must be "auto", "native", or "worktrunk"');
+	if (selection !== "auto" && selection !== "native" && selection !== "worktrunk" && selection !== "jj") throw new Error('worktree provider must be "auto", "native", "worktrunk", or "jj"');
 	if (selection === "native") return "native";
 	if (hasConfiguredWorktreeBaseDir(baseDir)) {
 		if (selection === "worktrunk") throw new Error("worktreeProvider='worktrunk' cannot be combined with worktreeBaseDir or PI_SUBAGENTS_WORKTREE_DIR");
+		if (selection === "jj") throw new Error("worktreeProvider='jj' cannot be combined with worktreeBaseDir or PI_SUBAGENTS_WORKTREE_DIR");
 		return "native";
+	}
+	if (selection === "jj") {
+		if (!isJJColocatedRepository(repoRoot)) throw new Error(`worktreeProvider='jj' requires a jj colocated repository (a .jj directory at the repository root): ${repoRoot}`);
+		let reason: string | undefined;
+		try {
+			const probeExitCodes = Array.from({ length: 256 }, (_, code) => code);
+			const version = await tx.command(JJ_COMMAND, ["--version"], { maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES, acceptedExitCodes: probeExitCodes });
+			if (version.status !== 0 || !/\b(?:jj\s+)?v?(\d+\.\d+(?:\.\d+)?)\b/i.test(version.stdout.trim())) reason = "jj is unavailable or returned an invalid version";
+			else {
+				const help = await tx.command(JJ_COMMAND, ["workspace", "add", "--help"], { maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES, acceptedExitCodes: probeExitCodes });
+				const missing = ["--name", "--colocate", "-r"].filter((flag) => !`${help.stdout}\n${help.stderr}`.includes(flag));
+				if (help.status !== 0 || missing.length) reason = `jj workspace add capability unavailable: ${missing.join(", ")}`;
+			}
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+			reason = error.message;
+		}
+		if (!reason) return "jj";
+		throw new Error(`jj provider is unavailable: ${reason}`);
 	}
 	if (selection === "auto" && isInsidePiExtensionsDirectory(repoRoot)) return "native";
 	let reason: string | undefined;
@@ -652,7 +725,8 @@ async function resolveSetupProvider(tx: SetupTransaction, requested: WorktreePro
 
 /** Whether a launch must bind its worktree-dependent paths after allocation. */
 export function shouldDeferWorktreeCwd(requested: WorktreeProvider | undefined, baseDir?: string): boolean {
-	return (requested ?? DEFAULT_WORKTREE_PROVIDER) !== "native" && !hasConfiguredWorktreeBaseDir(baseDir);
+	const selection = requested ?? DEFAULT_WORKTREE_PROVIDER;
+	return (selection === "auto" || selection === "worktrunk") && !hasConfiguredWorktreeBaseDir(baseDir);
 }
 
 /**
@@ -957,7 +1031,7 @@ async function createNativeWorktree(
 	try { fs.lstatSync(worktreePath); pathExists = true; }
 	catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
 	if (branch.status !== 1 || pathExists) throw new Error(`worktree path or branch already exists: ${worktreePath}, ${naming.requestedBranch}`);
-	tx.attempt(index, naming.requestedBranch, worktreePath);
+	tx.attempt(index, naming.requestedBranch, worktreePath, "native");
 	ensureProjectWorktreeDir(dedicatedRoot, toplevel);
 	const recordedBaseDir = normalizeComparableCwd(path.dirname(worktreePath));
 	await tx.git(toplevel, ["worktree", "add", worktreePath, "-b", naming.requestedBranch, baseCommit]);
@@ -974,6 +1048,67 @@ async function createNativeWorktree(
 	};
 	tx.validated(worktree);
 	return finalizeCreatedWorktree(tx, toplevel, cwdRelative, runId, baseCommit, setupHook, agent, worktree);
+}
+
+async function createJJWorktree(
+	tx: SetupTransaction,
+	toplevel: string,
+	cwdRelative: string,
+	runId: string,
+	index: number,
+	baseCommit: string,
+	setupHook: ResolvedWorktreeSetupHook | undefined,
+	agent: string | undefined,
+	dedicatedRoot: string,
+	labels: Array<string | undefined> | undefined,
+	tasks: Array<string | undefined> | undefined,
+	branchPrefix: string | undefined,
+): Promise<WorktreeInfo> {
+	const naming = buildWorktreeNaming({ runId, index, agent, label: labels?.[index], task: tasks?.[index], branchPrefix });
+	const worktreePath = buildNativeWorktreePath(dedicatedRoot, toplevel, runId, index);
+	assertSafeWorktreeLocation(worktreePath, toplevel, dedicatedRoot);
+	// Absence is required before claiming any partial artifacts from this attempt.
+	const workspaceName = naming.sanitizedPathComponent;
+	const workspace = await tx.command(JJ_COMMAND, ["workspace", "list", "--ignore-working-copy", "-T", 'self.name() ++ "\\n"'], { cwd: toplevel, maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES });
+	if (workspace.stdout.split("\n").map((line) => line.trim()).includes(workspaceName)) throw new Error(`jj workspace already exists: ${workspaceName}`);
+	let pathExists = false;
+	try { fs.lstatSync(worktreePath); pathExists = true; }
+	catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
+	if (pathExists) throw new Error(`worktree path already exists: ${worktreePath}`);
+	tx.attempt(index, workspaceName, worktreePath, "jj");
+	ensureProjectWorktreeDir(dedicatedRoot, toplevel);
+	const recordedBaseDir = normalizeComparableCwd(path.dirname(worktreePath));
+	const result = await tx.command(JJ_COMMAND, ["workspace", "add", "--name", workspaceName, "--colocate", "-r", baseCommit, worktreePath], { cwd: toplevel, maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES });
+	tx.progress.phase = "validation";
+	try {
+		if (result.status !== 0) throw new Error(`jj workspace add failed: ${result.stderr.trim() || result.stdout.trim() || "unknown failure"}`);
+		const stat = fs.lstatSync(worktreePath);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("jj workspace returned a path that is not a real directory");
+		if (normalizeComparableCwd(worktreePath) === normalizeComparableCwd(toplevel)) throw new Error("jj workspace returned the source checkout path");
+		const sourceCommonDirRaw = (await tx.gitChecked(toplevel, ["rev-parse", "--git-common-dir"])).trim();
+		const returnedCommonDirRaw = (await tx.gitChecked(worktreePath, ["rev-parse", "--git-common-dir"])).trim();
+		const sourceCommonDir = normalizeComparableCwd(path.isAbsolute(sourceCommonDirRaw) ? sourceCommonDirRaw : path.resolve(toplevel, sourceCommonDirRaw));
+		const returnedCommonDir = normalizeComparableCwd(path.isAbsolute(returnedCommonDirRaw) ? returnedCommonDirRaw : path.resolve(worktreePath, returnedCommonDirRaw));
+		if (returnedCommonDir !== sourceCommonDir) throw new Error("jj workspace returned a worktree for a different repository");
+		const listed = (await tx.command(JJ_COMMAND, ["workspace", "list", "--ignore-working-copy", "-T", 'self.name() ++ "\\n"'], { cwd: toplevel, maxBuffer: WORKTREE_COMMAND_OUTPUT_MAX_BYTES })).stdout;
+		if (!listed.split("\n").map((candidate) => candidate.trim()).includes(workspaceName)) throw new Error("jj workspace add returned without registering the workspace");
+		const worktree: WorktreeInfo = {
+			path: worktreePath,
+			recordedBaseDir,
+			agentCwd: cwdRelative ? path.join(worktreePath, cwdRelative) : worktreePath,
+			branch: workspaceName,
+			index,
+			nodeModulesLinked: false,
+			syntheticPaths: [],
+			provider: "jj",
+			naming,
+		};
+		tx.validated(worktree);
+		return finalizeCreatedWorktree(tx, toplevel, cwdRelative, runId, baseCommit, setupHook, agent, worktree);
+	} catch (error) {
+		tx.unknown(error);
+		throw error;
+	}
 }
 
 interface WorktrunkSwitchOutput {
@@ -1300,36 +1435,55 @@ function cleanupSingleWorktree(
 			}
 		}
 	}
-	try {
-		runGitChecked(setup.cwd, ["worktree", "remove", "--force", worktree.path]);
-		worktreeRemoved = true;
-	} catch (error) {
-		errors.push(`worktree removal failed: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (worktreeRemoved) {
-		let deleteBranch = true;
-		if (intent.kind === "preserve") {
-			// The handoff patch keeps the child's content but not its commits, so a branch holding the only copy of them stays.
-			try {
-				const tip = runGitChecked(setup.cwd, ["rev-parse", "--verify", `refs/heads/${worktree.branch}^{commit}`]).trim();
-				if (tip !== setup.baseCommit) {
-					const containing = runGitChecked(setup.cwd, ["for-each-ref", "--contains", tip, "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"]);
-					if (!containing.split("\n").some((ref) => ref && ref !== `refs/heads/${worktree.branch}`)) {
-						keptBranchTip = tip;
-						deleteBranch = false;
-					}
-				}
-			} catch (error) {
-				deleteBranch = false;
-				errors.push(`branch check failed: ${error instanceof Error ? error.message : String(error)}`);
-			}
+	if (worktree.provider === "jj") {
+		// jj workspaces carry no branch: the workspace name is the identity. Forgetting
+		// the workspace removes the git worktree behind it as well, then the directory
+		// is deleted from disk without creating any commits.
+		try {
+			const forget = spawnSync(JJ_COMMAND, ["workspace", "forget", "--ignore-working-copy", worktree.branch], { cwd: setup.cwd, encoding: "utf-8", windowsHide: true, shell: false });
+			if (forget.error) throw forget.error;
+			if (forget.status !== 0) throw new Error(forget.stderr.trim() || forget.stdout.trim() || "jj workspace forget failed");
+			worktreeRemoved = true;
+		} catch (error) {
+			errors.push(`jj workspace forget failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		if (deleteBranch) {
-			try {
-				runGitChecked(setup.cwd, ["branch", "-D", worktree.branch]);
-				branchRemoved = true;
-			} catch (error) {
-				errors.push(`branch removal failed: ${error instanceof Error ? error.message : String(error)}`);
+		if (worktreeRemoved) {
+			try { fs.rmSync(worktree.path, { recursive: true, force: true }); }
+			catch (error) { errors.push(`workspace directory removal failed: ${error instanceof Error ? error.message : String(error)}`); }
+			branchRemoved = true;
+		}
+	} else {
+		try {
+			runGitChecked(setup.cwd, ["worktree", "remove", "--force", worktree.path]);
+			worktreeRemoved = true;
+		} catch (error) {
+			errors.push(`worktree removal failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (worktreeRemoved) {
+			let deleteBranch = true;
+			if (intent.kind === "preserve") {
+				// The handoff patch keeps the child's content but not its commits, so a branch holding the only copy of them stays.
+				try {
+					const tip = runGitChecked(setup.cwd, ["rev-parse", "--verify", `refs/heads/${worktree.branch}^{commit}`]).trim();
+					if (tip !== setup.baseCommit) {
+						const containing = runGitChecked(setup.cwd, ["for-each-ref", "--contains", tip, "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"]);
+						if (!containing.split("\n").some((ref) => ref && ref !== `refs/heads/${worktree.branch}`)) {
+							keptBranchTip = tip;
+							deleteBranch = false;
+						}
+					}
+				} catch (error) {
+					deleteBranch = false;
+					errors.push(`branch check failed: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+			if (deleteBranch) {
+				try {
+					runGitChecked(setup.cwd, ["branch", "-D", worktree.branch]);
+					branchRemoved = true;
+				} catch (error) {
+					errors.push(`branch removal failed: ${error instanceof Error ? error.message : String(error)}`);
+				}
 			}
 		}
 	}
@@ -1372,18 +1526,51 @@ async function compensateSetup(tx: SetupTransaction): Promise<WorktreeCleanupRep
 		if (result.error || result.status === null || !acceptedExitCodes.includes(result.status)) throw result.error ?? new Error(result.stderr.trim() || "Rollback command failed");
 		return result;
 	};
+	const jj = async (args: string[]) => {
+		if (setupPoison) throw new Error(setupPoison);
+		tx.progress.command = { command: JJ_COMMAND, args: [...args] };
+		const result = await runSetupCommand(JJ_COMMAND, tx.progress.command.args, {
+			deadlineAt: tx.options.deadlineAt,
+			onSpawn: (process) => { Object.assign(tx.progress.command!, process); tx.publish(); },
+		});
+		const { stdout: _stdout, stdoutBuffer: _stdoutBuffer, stderr: _stderr, ...metadata } = result;
+		tx.progress.command.result = metadata;
+		if (result.processTree?.state === "unknown") tx.unknown(result.error ?? "Rollback command settlement unverified");
+		tx.publish();
+		if (result.error || result.status === null) throw result.error ?? new Error(result.stderr.trim() || "Rollback command failed");
+		return result;
+	};
+	const removeJJWorkspace = async (attemptPath: string, workspaceName: string): Promise<void> => {
+		const listed = (await jj(["workspace", "list", "--ignore-working-copy", "-T", 'self.name() ++ "\\n"'])).stdout;
+		if (listed.split("\n").map((line) => line.trim()).includes(workspaceName)) {
+			await jj(["workspace", "forget", workspaceName]);
+		} else if (fs.existsSync(attemptPath)) {
+			tx.unknown("Unregistered partial allocation retained");
+			throw new Error(tx.progress.unknown);
+		}
+		if (fs.existsSync(attemptPath)) fs.rmSync(attemptPath, { recursive: true, force: true });
+	};
 	for (const attempt of [...attempts].reverse()) {
 		if (!attempt.path) {
-			tx.unknown(`Allocation path unconfirmed for branch ${attempt.branch}`);
+			tx.unknown(`Allocation path unconfirmed for ${attempt.provider === "jj" ? "workspace" : "branch"} ${attempt.branch}`);
 			report.errors!.push(tx.progress.unknown!);
 			continue;
 		}
 		const known = setup.worktrees.find((worktree) => worktree.index === attempt.index);
+		const provider = known?.provider ?? attempt.provider ?? "native";
+		const isJJ = provider === "jj";
 		const task: WorktreeCleanupTask = { index: attempt.index, path: attempt.path, branch: attempt.branch,
-			provider: known?.provider ?? "native", naming: known?.naming, recordedBaseDir: known?.recordedBaseDir, worktreeRemoved: false, branchRemoved: false };
+			provider, naming: known?.naming, recordedBaseDir: known?.recordedBaseDir, worktreeRemoved: false, branchRemoved: false };
 		report.tasks.push(task);
 		try {
 			if (normalizeComparableCwd(attempt.path) === normalizeComparableCwd(setup.cwd)) throw new Error("Refusing source-checkout removal");
+			if (isJJ) {
+				await removeJJWorkspace(attempt.path, attempt.branch);
+				task.worktreeRemoved = true;
+				// jj workspaces have no branch; the workspace name is the identity.
+				task.branchRemoved = true;
+				continue;
+			}
 			if (attempt.validated) {
 				await git(["worktree", "remove", "--force", attempt.path]);
 				task.worktreeRemoved = true;
@@ -1412,12 +1599,17 @@ async function compensateSetup(tx: SetupTransaction): Promise<WorktreeCleanupRep
 			task.errors = [error instanceof Error ? error.message : String(error)];
 		}
 	}
+	const isGitAttempt = (attempt: (typeof attempts)[number]): boolean => {
+		const known = setup.worktrees.find((worktree) => worktree.index === attempt.index);
+		return (known?.provider ?? attempt.provider ?? "native") !== "jj";
+	};
+	const hasGitAttempts = attempts.some(isGitAttempt);
 	try {
-		if (attempts.length > 0) { await git(["worktree", "prune"]); report.pruned = true; }
+		if (attempts.length > 0 && hasGitAttempts) { await git(["worktree", "prune"]); report.pruned = true; }
 	} catch (error) { report.errors!.push(error instanceof Error ? error.message : String(error)); }
 	if (tx.progress.unknown) report.errors!.push(tx.progress.unknown);
 	report.tasks.sort((a, b) => a.index - b.index);
-	if (!setupPoison && (report.pruned || attempts.length === 0) && report.tasks.every((task) => task.worktreeRemoved && task.branchRemoved) && !report.errors!.length) report.state = "complete";
+	if (!setupPoison && (report.pruned || attempts.length === 0 || !hasGitAttempts) && report.tasks.every((task) => task.worktreeRemoved && task.branchRemoved) && !report.errors!.length) report.state = "complete";
 	return report;
 }
 
@@ -1431,28 +1623,44 @@ async function allocateWorktrees(tx: SetupTransaction, cwd: string, runId: strin
 	const setupHook = resolveWorktreeSetupHook(repo.toplevel, options?.setupHook);
 	const provider = await resolveSetupProvider(tx, options?.provider, options?.baseDir, repo.toplevel);
 	const branchPrefix = normalizeWorktreeBranchPrefix(options?.branchPrefix);
-	const dedicatedRoot = provider === "native"
+	const dedicatedRoot = provider === "native" || provider === "jj"
 		? resolveWorktreeDedicatedRoot(options?.baseDir, repo.toplevel, (options?.provider ?? DEFAULT_WORKTREE_PROVIDER) === "auto")
 		: undefined;
 	const worktrees = tx.progress.setup.worktrees;
 
 	try {
-		if (provider === "native") {
+		if (provider === "native" || provider === "jj") {
 			for (let index = 0; index < count; index++) {
-				worktrees[index] = await createNativeWorktree(
-					tx,
-					repo.toplevel,
-					repo.cwdRelative,
-					runId,
-					index,
-					repo.baseCommit,
-					setupHook,
-					options?.agents?.[index],
-					dedicatedRoot!,
-					options?.labels,
-					options?.tasks,
-					branchPrefix,
-				);
+				const created = provider === "native"
+					? await createNativeWorktree(
+						tx,
+						repo.toplevel,
+						repo.cwdRelative,
+						runId,
+						index,
+						repo.baseCommit,
+						setupHook,
+						options?.agents?.[index],
+						dedicatedRoot!,
+						options?.labels,
+						options?.tasks,
+						branchPrefix,
+					)
+					: await createJJWorktree(
+						tx,
+						repo.toplevel,
+						repo.cwdRelative,
+						runId,
+						index,
+						repo.baseCommit,
+						setupHook,
+						options?.agents?.[index],
+						dedicatedRoot!,
+						options?.labels,
+						options?.tasks,
+						branchPrefix,
+					);
+				worktrees[index] = created;
 			}
 		} else {
 			for (let index = 0; index < count; index++) {
@@ -1555,13 +1763,17 @@ export function cleanupWorktrees(
 	tasks.sort((left, right) => left.index - right.index);
 	const errors: string[] = [];
 	let pruned = false;
+	// jj workspaces are forgotten with their workspace; there is no git-worktree state left to prune.
+	const hasGitWorktrees = setup.worktrees.some((worktree) => worktree.provider !== "jj");
 	try {
-		runGitChecked(setup.cwd, ["worktree", "prune"]);
-		pruned = true;
+		if (hasGitWorktrees) {
+			runGitChecked(setup.cwd, ["worktree", "prune"]);
+			pruned = true;
+		}
 	} catch (error) {
 		errors.push(`worktree prune failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const state = tasks.every(isWorktreeCleanupTaskDone) && pruned ? "complete" : "partial";
+	const state = tasks.every(isWorktreeCleanupTaskDone) && (pruned || !hasGitWorktrees) ? "complete" : "partial";
 	return {
 		state,
 		tasks,

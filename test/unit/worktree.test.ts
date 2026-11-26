@@ -274,6 +274,124 @@ console.log(JSON.stringify({ action: "created", branch, path: repo, created_bran
 		}
 	});
 
+	it("records jj workspaces and forgets them with jj in cleanup", async () => {
+		try { resolveWorktreeProvider("jj"); } catch { return; }
+		const repoDir = createRepo("pi-worktree-jj-");
+		const init = spawnSync("jj", ["git", "init", "--colocate"], { cwd: repoDir, encoding: "utf-8" });
+		assert.equal(init.status, 0, init.stderr);
+		let setup: WorktreeSetup | undefined;
+		try {
+			setup = await createWorktrees(repoDir, "jj-s0", 1, {
+				provider: "jj",
+				agents: ["worker"],
+				labels: ["Review API"],
+				tasks: ["Review API behavior"],
+				branchPrefix: "pi-test/",
+			});
+			const worktree = setup.worktrees[0]!;
+			assert.equal(worktree.provider, "jj");
+			const naming = buildWorktreeNaming({ runId: "jj-s0", index: 0, agent: "worker", label: "Review API", task: "Review API behavior", branchPrefix: "pi-test/" });
+			assert.equal(worktree.branch, naming.sanitizedPathComponent);
+			assert.equal(worktree.naming?.sanitizedPathComponent, worktree.branch);
+			assert.ok(fs.existsSync(worktree.path));
+			assert.notEqual(worktree.path, resolveExpectedWorktreeAgentCwd(repoDir, "jj-s0", 0) + "-wrong");
+			const list = spawnSync("jj", ["workspace", "list", "--ignore-working-copy", "-T", "self.name() ++ \"\\n\""], { cwd: repoDir, encoding: "utf-8" });
+			assert.equal(list.status, 0, list.stderr);
+			assert.ok(list.stdout.split("\n").map((line) => line.trim()).includes(worktree.branch), `workspace '${worktree.branch}' not registered: ${list.stdout}`);
+		} finally {
+			if (setup && fs.existsSync(setup.worktrees[0]!.path)) cleanupWorktrees(setup, { kind: "setup-rollback" });
+			cleanupRepo(repoDir);
+		}
+	});
+
+	it("captures diffs in a jj workspace through the git-based path", async () => {
+		try { resolveWorktreeProvider("jj"); } catch { return; }
+		const repoDir = createRepo("pi-worktree-jj-capture-");
+		const init = spawnSync("jj", ["git", "init", "--colocate"], { cwd: repoDir, encoding: "utf-8" });
+		assert.equal(init.status, 0, init.stderr);
+		const diffsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-worktree-jj-diffs-"));
+		let setup: WorktreeSetup | undefined;
+		try {
+			setup = await createWorktrees(repoDir, "jj-capture-s0", 1, { provider: "jj", agents: ["worker"] });
+			const worktree = setup.worktrees[0]!;
+			fs.writeFileSync(path.join(worktree.path, "new-file.txt"), "captured in jj\n", "utf-8");
+			const diffs = diffWorktrees(setup, ["worker"], diffsDir);
+			assert.equal(diffs.length, 1);
+			assert.equal(diffs[0]!.filesChanged, 1);
+			assert.match(fs.readFileSync(diffs[0]!.patchPath, "utf-8"), /new-file\.txt/);
+		} finally {
+			if (setup && fs.existsSync(setup.worktrees[0]!.path)) cleanupWorktrees(setup, { kind: "setup-rollback" });
+			cleanupRepo(repoDir);
+			fs.rmSync(diffsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("forgets jj workspaces and removes their directory on cleanup", async () => {
+		try { resolveWorktreeProvider("jj"); } catch { return; }
+		const repoDir = createRepo("pi-worktree-jj-cleanup-");
+		const init = spawnSync("jj", ["git", "init", "--colocate"], { cwd: repoDir, encoding: "utf-8" });
+		assert.equal(init.status, 0, init.stderr);
+		let setup: WorktreeSetup | undefined;
+		try {
+			const sourceHead = git(repoDir, ["rev-parse", "HEAD"]);
+			setup = await createWorktrees(repoDir, "jj-cleanup-s0", 1, { provider: "jj", agents: ["worker"] });
+			const worktree = setup.worktrees[0]!;
+			const report = cleanupWorktrees(setup, { kind: "setup-rollback" });
+			assert.equal(report.state, "complete");
+			assert.equal(report.tasks[0]?.worktreeRemoved, true);
+			assert.equal(report.tasks[0]?.branchRemoved, true);
+			assert.equal(fs.existsSync(worktree.path), false);
+			const list = spawnSync("jj", ["workspace", "list", "--ignore-working-copy", "-T", "self.name() ++ \"\\n\""], { cwd: repoDir, encoding: "utf-8" });
+			assert.equal(list.status, 0, list.stderr);
+			assert.ok(!list.stdout.split("\n").map((line) => line.trim()).includes(worktree.branch), `workspace '${worktree.branch}' was not forgotten`);
+			// No commits were created in the source repo nor in the workspace.
+			assert.equal(git(repoDir, ["rev-parse", "HEAD"]), sourceHead);
+			assert.deepEqual(git(repoDir, ["worktree", "list", "--porcelain"]).split("\n").filter((line) => line.startsWith("worktree ")), [`worktree ${git(repoDir, ["rev-parse", "--show-toplevel"])}`]);
+		} finally {
+			if (setup && fs.existsSync(setup.worktrees[0]!.path)) cleanupWorktrees(setup, { kind: "setup-rollback" });
+			cleanupRepo(repoDir);
+		}
+	});
+
+	it("rejects jj allocation outside a colocated repository", async () => {
+		try { resolveWorktreeProvider("jj"); } catch { return; }
+		const repoDir = createRepo("pi-worktree-jj-plain-");
+		try {
+			await assert.rejects(
+				() => createWorktrees(repoDir, "jj-plain-s0", 1, { provider: "jj" }),
+				/colocated/i,
+			);
+		} finally {
+			cleanupRepo(repoDir);
+		}
+	});
+
+	it("fails closed when jj is unavailable", async () => {
+		const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), "pi-worktree-fake-jj-"));
+		const fakeJJ = path.join(fakeBin, process.platform === "win32" ? "git-jj" : "jj");
+		fs.writeFileSync(fakeJJ, "#!/bin/sh\nprintf 'not-jj\\n'\n", "utf-8");
+		fs.chmodSync(fakeJJ, 0o755);
+		const previousPath = process.env.PATH;
+		const previousWindowsPath = process.env.Path;
+		const previousPathExt = process.env.PATHEXT;
+		const repoDir = createRepo("pi-worktree-jj-unavailable-");
+		try {
+			process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
+			process.env.Path = `${fakeBin}${path.delimiter}${previousWindowsPath ?? previousPath ?? ""}`;
+			process.env.PATHEXT = [".CMD", ".EXE", ".BAT", previousPathExt ?? ""].filter(Boolean).join(path.delimiter);
+			assert.throws(() => resolveWorktreeProvider("jj"), /jj provider is unavailable/i);
+		} finally {
+			if (previousPath === undefined) delete process.env.PATH;
+			else process.env.PATH = previousPath;
+			if (previousWindowsPath === undefined) delete process.env.Path;
+			else process.env.Path = previousWindowsPath;
+			if (previousPathExt === undefined) delete process.env.PATHEXT;
+			else process.env.PATHEXT = previousPathExt;
+			cleanupRepo(repoDir);
+			fs.rmSync(fakeBin, { recursive: true, force: true });
+		}
+	});
+
 	it("falls back to native only when Worktrunk capability probing fails", async () => {
 		const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), "pi-worktree-fake-wt-"));
 		const fakeWt = path.join(fakeBin, process.platform === "win32" ? "git-wt" : "wt");

@@ -1040,7 +1040,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 	const availableModels = params.availableModels;
 	const runnerCwd = resolveChildCwd(ctx.cwd, cwd);
 	const launchMachine = params.machine;
-	let managedWorktreeProvider: "native" | "worktrunk" | undefined;
+	let managedWorktreeProvider: "native" | "worktrunk" | "jj" | undefined;
 	try {
 		if (chain.some((step) => "worktree" in step && step.worktree === true)) {
 			const resolved = resolveWorktreeProvider(worktreeProvider, worktreeBaseDir);
@@ -1394,7 +1394,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 						let behaviorCwd: string | undefined;
 						if (s.worktree && managedWorktreeProvider === "worktrunk") {
 							behaviorCwd = WORKTREE_AGENT_CWD_PLACEHOLDER;
-						} else if (s.worktree && managedWorktreeProvider === "native") {
+						} else if (s.worktree && (managedWorktreeProvider === "native" || managedWorktreeProvider === "jj")) {
 							try {
 								behaviorCwd = resolveExpectedWorktreeAgentCwd(runnerCwd, `${id}-s${stepIndex}`, taskIndex, worktreeBaseDir);
 							} catch {
@@ -1451,7 +1451,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			let behaviorCwd: string | undefined;
 			if (sequential.worktree && managedWorktreeProvider === "worktrunk") {
 				behaviorCwd = WORKTREE_AGENT_CWD_PLACEHOLDER;
-			} else if (sequential.worktree && managedWorktreeProvider === "native") {
+			} else if (sequential.worktree && (managedWorktreeProvider === "native" || managedWorktreeProvider === "jj")) {
 				try {
 					behaviorCwd = resolveExpectedWorktreeAgentCwd(runnerCwd, `${id}-s${stepIndex}`, 0, worktreeBaseDir);
 				} catch {
@@ -1960,7 +1960,7 @@ export function executeAsyncSingle(
 			return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
 		}
 	}
-	let managedWorktreeProvider: "native" | "worktrunk" | undefined;
+	let managedWorktreeProvider: "native" | "worktrunk" | "jj" | undefined;
 	if (params.worktree === true) {
 		try {
 			const resolved = resolveWorktreeProvider(params.worktreeProvider, worktreeBaseDir);
@@ -1971,7 +1971,7 @@ export function executeAsyncSingle(
 	}
 	const instructionCwd = params.worktree === true && managedWorktreeProvider === "worktrunk"
 		? WORKTREE_AGENT_CWD_PLACEHOLDER
-		: params.worktree === true && managedWorktreeProvider === "native"
+		: params.worktree === true && (managedWorktreeProvider === "native" || managedWorktreeProvider === "jj")
 		? resolveExpectedWorktreeAgentCwd(runnerCwd, `${id}-s0`, 0, worktreeBaseDir)
 		: machine?.cwd ?? runnerCwd;
 	const readExistenceCwd = params.worktree === true ? runnerCwd : instructionCwd;
@@ -2181,7 +2181,7 @@ export function executeAsyncSingle(
 		sourceRunId: id,
 		...(ctx.currentSessionId ? { sessionId: ctx.currentSessionId } : {}),
 		// The worktree the runner will create, fixed here from launch inputs (the runner's own naming call).
-		...(managedWorktreeProvider === "native" ? { managedWorktree: { provider: "native" as const, cwd: instructionCwd } } : {}),
+		...(managedWorktreeProvider === "native" || managedWorktreeProvider === "jj" ? { managedWorktree: { provider: managedWorktreeProvider as "native" | "jj", cwd: instructionCwd } } : {}),
 		...(managedWorktreeProvider === "worktrunk" ? { managedWorktree: { provider: "worktrunk" as const, branch: buildWorktreeNaming({ runId: `${id}-s0`, index: 0, agent, label: lane?.key ?? params.workflowKey, task: taskText, branchPrefix: worktreeBranchPrefix }).requestedBranch } } : {}),
 		...(params.agentContract ? { agentContract: params.agentContract } : {}),
 		agent,

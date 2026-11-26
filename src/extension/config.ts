@@ -160,8 +160,8 @@ function validateConfig(config: Record<string, unknown>): void {
 	if (config.worktree !== undefined && typeof config.worktree !== "boolean") {
 		throw new Error("config.worktree must be a boolean");
 	}
-	if (config.worktreeProvider !== undefined && config.worktreeProvider !== "auto" && config.worktreeProvider !== "native" && config.worktreeProvider !== "worktrunk") {
-		throw new Error('config.worktreeProvider must be "auto", "native", or "worktrunk"');
+	if (config.worktreeProvider !== undefined && config.worktreeProvider !== "auto" && config.worktreeProvider !== "native" && config.worktreeProvider !== "worktrunk" && config.worktreeProvider !== "jj") {
+		throw new Error('config.worktreeProvider must be "auto", "native", "worktrunk", or "jj"');
 	}
 	if (config.worktreeBranchPrefix !== undefined) {
 		if (typeof config.worktreeBranchPrefix !== "string") throw new Error("config.worktreeBranchPrefix must be a string");

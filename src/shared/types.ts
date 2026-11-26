@@ -405,7 +405,7 @@ export type SubagentResultStatus = "running" | "completed" | "failed" | "paused"
 export type SubagentOutputState = "present" | "absent" | "unknown";
 export type SubagentRunMode = "single" | "parallel" | "chain" | "workflow";
 export type SubagentResultMode = SubagentRunMode;
-export type WorktreeProvider = "auto" | "native" | "worktrunk";
+export type WorktreeProvider = "auto" | "native" | "worktrunk" | "jj";
 export type ManagedWorktreeProvider = Exclude<WorktreeProvider, "auto">;
 
 export interface WorktreeNaming {
@@ -849,7 +849,7 @@ export interface SteeringRecoveryDescriptor {
 	 * The managed worktree the launch chose, so a resume never takes its cwd from the run's own
 	 * handoff.json alone: the native cwd the parent computed, or the Worktrunk branch it requested.
 	 */
-	managedWorktree?: { provider: "native"; cwd: string } | { provider: "worktrunk"; branch: string };
+	managedWorktree?: { provider: "native"; cwd: string } | { provider: "worktrunk"; branch: string } | { provider: "jj"; cwd: string };
 	/** Git ref used to allocate managed worktrees for this run. */
 	baseRef?: string;
 	/** Launcher name the run was wrapped with, or null when it ran unwrapped; resume re-reads its argv from current user config.

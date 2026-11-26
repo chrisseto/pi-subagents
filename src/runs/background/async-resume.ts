@@ -398,7 +398,7 @@ export function readAsyncRecoveryDescriptor(runsRoot: string, runId: string): St
 	if (parsed.managedWorktree !== undefined) {
 		const worktree = parsed.managedWorktree as Record<string, unknown> | null;
 		const valid = !!worktree && typeof worktree === "object" && !Array.isArray(worktree) && (
-			(worktree.provider === "native" && typeof worktree.cwd === "string" && path.isAbsolute(worktree.cwd) && Object.keys(worktree).length === 2)
+			((worktree.provider === "native" || worktree.provider === "jj") && typeof worktree.cwd === "string" && path.isAbsolute(worktree.cwd) && Object.keys(worktree).length === 2)
 			|| (worktree.provider === "worktrunk" && typeof worktree.branch === "string" && !!worktree.branch.trim() && Object.keys(worktree).length === 2));
 		if (!valid) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': managedWorktree is invalid.`);
 	}
@@ -471,8 +471,8 @@ export function readAsyncRecoveryDescriptor(runsRoot: string, runId: string): St
  * native path the parent computed, or a worktree git itself lists on the requested Worktrunk branch.
  */
 function assertLaunchedWorktreeCwd(runId: string, launchCwd: string, launched: NonNullable<SteeringRecoveryDescriptor["managedWorktree"]>, handoffCwd: string): string {
-	const listed = launched.provider === "native" ? undefined : findListedWorktreeOnBranch(launchCwd, launched.branch);
-	const matches = launched.provider === "native"
+	const listed = launched.provider === "native" || launched.provider === "jj" ? undefined : findListedWorktreeOnBranch(launchCwd, launched.branch);
+	const matches = launched.provider === "native" || launched.provider === "jj"
 		? isComparablePathInside(launched.cwd, handoffCwd) && isComparablePathInside(handoffCwd, launched.cwd)
 		: listed !== undefined && isComparablePathInside(listed, handoffCwd);
 	if (!matches) throw new Error(`Async run '${runId}' managed worktree ${handoffCwd} is not the worktree its launch created.`);
@@ -481,9 +481,9 @@ function assertLaunchedWorktreeCwd(runId: string, launchCwd: string, launched: N
 
 /** A run launched in a worktree resumes in it, never in the source checkout, even when handoff.json is missing. */
 function launchedWorktreeCwdWithoutHandoff(runId: string, launchCwd: string, launched: NonNullable<SteeringRecoveryDescriptor["managedWorktree"]>): string {
-	const cwd = launched.provider === "native" ? launched.cwd : findListedWorktreeAgentCwd(launchCwd, launched.branch);
+	const cwd = launched.provider === "native" || launched.provider === "jj" ? launched.cwd : findListedWorktreeAgentCwd(launchCwd, launched.branch);
 	if (cwd === undefined || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-		throw new Error(`Async run '${runId}' ran in a managed worktree (${launched.provider === "native" ? launched.cwd : `branch ${launched.branch}`}) that no longer exists; it cannot resume in the source checkout.`);
+		throw new Error(`Async run '${runId}' ran in a managed worktree (${launched.provider === "native" || launched.provider === "jj" ? launched.cwd : `branch ${launched.branch}`}) that no longer exists; it cannot resume in the source checkout.`);
 	}
 	return cwd;
 }
